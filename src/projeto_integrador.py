@@ -57,8 +57,8 @@ class Particulas:
     VENTO = (-0.93, 0.37)             # direcao do fluxo: x<0 = esquerda, y>0 = para baixo (inverta o sinal se preciso)
     N_NEVE, N_FAISCA = 90, 70         # quantidade maxima de cada tipo
     NEVE_VEL, NEVE_QUEDA = (150, 230), (60, 110)    # px por unidade de tempo_ar (vento / queda)
-    FAISCA_VEL = (260, 520)
-    NEVE_VIDA, FAISCA_VIDA = (2.5, 4.5), (.5, 1.2)  # duracao em unidades de tempo_ar
+    FAISCA_VEL = (180, 270)
+    NEVE_VIDA, FAISCA_VIDA = (2.5, 4.5), (.8, 1.9)  # duracao em unidades de tempo_ar
     SHIFT = 4                         # coordenadas com 4 bits fracionarios (x16): movimento suave
 
     def __init__(self, w: int, h: int, semente: int = 7):
