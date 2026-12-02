@@ -49,94 +49,163 @@ def _suave(u: float) -> float:
 
 
 class Particulas:
-    """Flocos (frio) e faiscas (quente) levados pelo vento do fluxo. Velocidades em pixels por segundo."""
-    VENTO = (-0.93, 0.37)        # direcao do fluxo: esquerda e levemente para baixo (inverta o sinal se preciso)
-    QUEDA = (12, 25)             # px/s extras para baixo (so a neve)
+    """Flocos (frio) e brasas (quente) levados pelo vento da imagem. Velocidades em pixels por segundo.
+
+    O campo de vento e extraido da propria fluxo_base.png: a direcao segue os filamentos
+    (tensor de estrutura) e a densidade segue o brilho, entao as particulas nascem e
+    vivem dentro da faixa de ar e somem ao sair dela.
+    """
+    VENTO = (-0.93, 0.37)        # direcao media (esquerda, levemente para baixo): usada onde a imagem e escura
     BOOST = 1.6                  # vento 60% mais forte com o cooler ligado
-    CONF = {                     # n = quantidade | vel = px/s | vida = segundos | raio = px (da particula mais proxima)
-        "neve":   dict(n=80, vel=(20, 40),  vida=(8, 14),   raio=4.0),
-        "faisca": dict(n=60, vel=(70, 150), vida=(.8, 1.8), raio=3.5),
+    ESTILO_CALOR = "brasa"       # "brasa" = pontos incandescentes | "bruma" = nuvens de ar quente
+    SOLTAS = True                # True = desprendem dos fios e viajam ate a borda | False = ficam presas aos fios
+    SOLTURA = (.15, .45)         # trecho da vida em que a particula se solta (0 = nasce, 1 = morre)
+    ACELERA = 2.2                # quanto acelera depois de solta (1 = mesma velocidade)
+    VIDA_SOLTA = {"neve": (16, 26), "faisca": (9, 16)}   # vida maior: tempo para atravessar a tela
+    CONF = {                     # n = quantidade | vel = px/s | vida = s | raio = px (particula mais proxima)
+        "neve":   dict(n=90, vel=(14, 30), vida=(6, 11),   raio=2.6),
+        "faisca": dict(n=80, vel=(18, 42), vida=(2.5, 5),  raio=2.4),
     }
 
-    def __init__(self, w: int, h: int, semente: int = 7):
+    def __init__(self, w: int, h: int, base: np.ndarray, semente: int = 7):
         self.w, self.h, self.rng = w, h, np.random.default_rng(semente)   # semente fixa: video sempre igual
+        self._campo(base)
         self.g = {nome: self._criar(nome) for nome in self.CONF}
-        self.t_ant, self.tp = None, 0.0          # tp = relogio proprio das particulas, em segundos
+        self.t_ant, self.tp = None, 0.0
+
+    def _campo(self, base: np.ndarray):
+        """Mapa de densidade (onde ha ar) e direcao local dos filamentos."""
+        cinza = base.max(axis=2).astype(np.float32) / 255
+        s = max(self.w, self.h)
+        dens = cv2.GaussianBlur(cinza, (0, 0), s / 45)
+        self.dens = np.clip(dens / (np.percentile(dens, 99.5) + 1e-6), 0, 1)
+        g = cv2.GaussianBlur(cinza, (0, 0), 2)
+        gx, gy = cv2.Sobel(g, cv2.CV_32F, 1, 0), cv2.Sobel(g, cv2.CV_32F, 0, 1)
+        sig = s / 30
+        jxx, jyy, jxy = (cv2.GaussianBlur(m, (0, 0), sig) for m in (gx * gx, gy * gy, gx * gy))
+        ang = .5 * np.arctan2(2 * jxy, jxx - jyy) + np.pi / 2     # perpendicular ao gradiente = ao longo do fio
+        dx, dy = np.cos(ang), np.sin(ang)
+        inv = dx * self.VENTO[0] + dy * self.VENTO[1] < 0          # orienta tudo no sentido do vento
+        dx[inv], dy[inv] = -dx[inv], -dy[inv]
+        coer = np.sqrt((jxx - jyy) ** 2 + 4 * jxy ** 2) / (jxx + jyy + 1e-6)   # 1 = fios bem alinhados
+        k = np.clip(coer * 1.5, 0, 1) * np.clip(self.dens * 2, 0, 1)
+        dx, dy = k * dx + (1 - k) * self.VENTO[0], k * dy + (1 - k) * self.VENTO[1]
+        n = np.sqrt(dx * dx + dy * dy) + 1e-6
+        self.dirx, self.diry = (dx / n).astype(np.float32), (dy / n).astype(np.float32)
+        p = (self.dens ** 2) * (.35 + .65 * np.arange(self.w, dtype=np.float32)[None, :] / self.w)  # nasce mais a direita
+        self.prob = (p / p.sum()).ravel()
+
+    def _amostra(self, arr, x, y):
+        xi = np.clip(x.astype(np.int32), 0, self.w - 1)
+        yi = np.clip(y.astype(np.int32), 0, self.h - 1)
+        return arr[yi, xi]
 
     def _criar(self, nome: str) -> dict:
         n = self.CONF[nome]["n"]
-        g = {k: np.zeros(n, np.float32) for k in ("x", "y", "vx", "vy", "idade", "dur", "raio", "brilho", "fase", "freq", "amp")}
+        g = {k: np.zeros(n, np.float32) for k in ("x", "y", "vx", "vy", "vel", "idade", "dur", "raio", "brilho", "fase", "freq", "amp")}
         g["nome"] = nome
         self._renascer(g, np.arange(n))
-        g["idade"] = self.rng.uniform(0, 1, n).astype(np.float32) * g["dur"]   # nao nascem todas juntas
+        g["idade"] = self.rng.uniform(0, 1, n).astype(np.float32) * g["dur"]
         return g
 
     def _renascer(self, g: dict, idx: np.ndarray):
         c, r, n, neve = self.CONF[g["nome"]], self.rng, len(idx), g["nome"] == "neve"
-        prof = r.uniform(.4, 1, n)                       # profundidade: 1 = perto (maior, rapida, brilhante), .4 = longe
-        a = r.uniform(-.2, .2, n)                        # leve desvio do vento (~ +-11 graus)
-        dx = self.VENTO[0] * np.cos(a) - self.VENTO[1] * np.sin(a)
-        dy = self.VENTO[0] * np.sin(a) + self.VENTO[1] * np.cos(a)
-        vel = r.uniform(*c["vel"], n) * prof
-        g["x"][idx], g["y"][idx] = r.uniform(-20, self.w + 20, n), r.uniform(-20, self.h + 20, n)
-        g["vx"][idx] = dx * vel
-        g["vy"][idx] = dy * vel + (r.uniform(*self.QUEDA, n) * prof if neve else 0)   # neve tambem cai
-        g["idade"][idx], g["dur"][idx] = 0, r.uniform(*c["vida"], n)
-        g["raio"][idx], g["brilho"][idx] = c["raio"] * prof, .45 + .55 * prof
+        prof = r.uniform(.4, 1, n)                       # 1 = perto (maior, mais rapida, mais brilhante)
+        pos = r.choice(self.prob.size, n, p=self.prob)
+        x = (pos % self.w + r.uniform(-.5, .5, n)).astype(np.float32)
+        y = (pos // self.w + r.uniform(-.5, .5, n)).astype(np.float32)
+        g["x"][idx], g["y"][idx] = x, y
+        g["vel"][idx] = r.uniform(*c["vel"], n) * prof
+        g["vx"][idx] = self._amostra(self.dirx, x, y) * g["vel"][idx]
+        g["vy"][idx] = self._amostra(self.diry, x, y) * g["vel"][idx]
+        vida = self.VIDA_SOLTA[g["nome"]] if self.SOLTAS else c["vida"]
+        g["idade"][idx], g["dur"][idx] = 0, r.uniform(*vida, n)
+        g["raio"][idx], g["brilho"][idx] = c["raio"] * (.5 + .5 * prof), .4 + .6 * prof
         g["fase"][idx] = r.uniform(0, 2 * np.pi, n)
-        g["freq"][idx] = r.uniform(.8, 1.6, n) if neve else r.uniform(18, 30, n)   # balanco lento / cintilar rapido
-        g["amp"][idx] = r.uniform(8, 18, n)                                          # balanco lateral da neve (px)
+        g["freq"][idx] = r.uniform(.6, 1.3, n) if neve else r.uniform(5, 11, n)   # balanco lento / tremeluzir
+        g["amp"][idx] = r.uniform(4, 10, n) if neve else r.uniform(2, 5, n)        # oscilacao lateral (px/s)
 
-    def desenhar(self, frame: np.ndarray, t: float, mistura: float | None, cooler: bool | None):
+    def desenhar(self, frame: np.ndarray, t: float, mistura: float | None, cooler: bool | None = None):
         """Move as particulas e desenha sobre `frame` (BGR). mistura: 0 = frio ... 1 = quente; None = sem dados."""
-        ritmo = 1.9 if cooler else .35                   # mesmo fator que acelera o tempo_ar: dividir devolve segundos reais
+        ritmo = 1.8 if cooler else .35                   # mesmo fator do tempo_ar: dividir devolve segundos reais
         dt = 0.0 if self.t_ant is None else min(max((t - self.t_ant) / ritmo, 0.0), .12)
         self.t_ant, self.tp = t, self.tp + dt
-        for g in self.g.values():
-            g["x"] += g["vx"] * dt * (self.BOOST if cooler else 1)
-            g["y"] += g["vy"] * dt * (self.BOOST if cooler else 1)
+        boost = self.BOOST if cooler else 1.0
+        suav = 1 - math.exp(-dt * 2.5)                   # inercia: curvas suaves ao seguir os fios
+        for nome, g in self.g.items():
+            dx, dy = self._amostra(self.dirx, g["x"], g["y"]), self._amostra(self.diry, g["x"], g["y"])
+            solta = self._solta(g)                                          # 0 = presa ao fio ... 1 = livre
+            dx, dy = dx * (1 - solta) + self.VENTO[0] * solta, dy * (1 - solta) + self.VENTO[1] * solta
+            n = np.sqrt(dx * dx + dy * dy) + 1e-6
+            dx, dy = dx / n, dy / n
+            vel = g["vel"] * boost * (1 + (self.ACELERA - 1) * solta)
+            osc = np.sin(g["fase"] + self.tp * g["freq"]) * g["amp"] * (1 + solta)   # oscilacao perpendicular
+            alvo_x = dx * vel - dy * osc
+            alvo_y = dy * vel + dx * osc + (5 if nome == "neve" else -4)   # neve desce, brasa sobe
+            g["vx"] += (alvo_x - g["vx"]) * suav
+            g["vy"] += (alvo_y - g["vy"]) * suav
+            g["x"] += g["vx"] * dt
+            g["y"] += g["vy"] * dt
             g["idade"] += dt
-            fora = (g["x"] < -30) | (g["x"] > self.w + 30) | (g["y"] < -30) | (g["y"] > self.h + 30)
+            fora = (g["x"] < -20) | (g["x"] > self.w + 20) | (g["y"] < -20) | (g["y"] > self.h + 20)
             idx = np.flatnonzero((g["idade"] >= g["dur"]) | fora)
             if idx.size:
                 self._renascer(g, idx)
-        if mistura is None:                              # sem dados do sensor: nao mostra particulas
+        if mistura is None:
             return
-        quente = _suave((mistura - .25) / .5)            # troca de neve para faisca entre ~25 e ~28,5 C
-        camada = np.zeros_like(frame)
-        self._neve(camada, 1 - quente)
-        self._faiscas(camada, quente)
-        cv2.add(frame, camada, dst=frame)                # soma de luz: so clareia, nao apaga o fluxo
+        quente = _suave((mistura - .25) / .5)            # troca de neve para brasa entre ~25 e ~28,5 C
+        nitido, brilho = np.zeros_like(frame), np.zeros_like(frame)
+        self._neve(nitido, brilho, 1 - quente)
+        self._faiscas(nitido, brilho, quente)
+        halo = cv2.GaussianBlur(brilho, (0, 0), 6)       # bloom: brilho difuso, como os pontos de luz da imagem
+        cv2.add(frame, halo, dst=frame)
+        cv2.add(frame, nitido, dst=frame)
+
+    def _solta(self, g):
+        if not self.SOLTAS:
+            return np.zeros_like(g["x"])
+        a, b = self.SOLTURA
+        u = np.clip((g["idade"] / g["dur"] - a) / (b - a), 0, 1)
+        return u * u * (3 - 2 * u)
 
     def _alfa(self, g, peso):
-        """Brilho de cada particula: nasce, brilha e some (seno da idade) x profundidade x quantidade visivel."""
-        ganho = np.clip(peso * len(g["x"]) - np.arange(len(g["x"])), 0, 1)       # aparecem/somem aos poucos
-        return np.sin(np.pi * g["idade"] / g["dur"]) * g["brilho"] * ganho
+        """Nasce, brilha e some x profundidade x quantidade visivel x presenca dentro do fluxo."""
+        ganho = np.clip(peso * len(g["x"]) - np.arange(len(g["x"])), 0, 1)
+        no_fluxo = np.clip(self._amostra(self.dens, g["x"], g["y"]) * 2.2, 0, 1)
+        if self.SOLTAS:                                  # solta: fica visivel fora do fluxo, some so no fim / na borda
+            solta = self._solta(g)
+            no_fluxo = no_fluxo * (1 - solta) + solta
+            vida = np.minimum(1, g["idade"] / .8) * np.clip((g["dur"] - g["idade"]) / 2.0, 0, 1)
+            return vida * g["brilho"] * ganho * no_fluxo
+        return np.sin(np.pi * g["idade"] / g["dur"]) * g["brilho"] * ganho * no_fluxo
 
-    def _neve(self, camada, peso):
-        g, f, S = self.g["neve"], 16, 4                  # S = bits fracionarios (sub-pixel): movimento suave
-        bal = np.sin(g["fase"] + self.tp * g["freq"]) * g["amp"]                 # balanco perpendicular ao vento
-        px, py = g["x"] - self.VENTO[1] * bal, g["y"] + self.VENTO[0] * bal
-        for x, y, r, a in zip(px, py, g["raio"], self._alfa(g, peso)):
-            if a > .04:
-                cor, centro = (255 * a, 238 * a, 215 * a), (int(x * f), int(y * f))
-                cv2.circle(camada, centro, int((r + 2) * f), tuple(int(v * .22) for v in cor), -1, cv2.LINE_AA, S)  # halo
-                cv2.circle(camada, centro, int(r * f), tuple(int(v) for v in cor), -1, cv2.LINE_AA, S)              # miolo
+    def _neve(self, nitido, brilho, peso):
+        g, f, S = self.g["neve"], 16, 4
+        for x, y, r, a in zip(g["x"], g["y"], g["raio"], self._alfa(g, peso)):
+            if a > .03:
+                c = (int(255 * a), int(240 * a), int(220 * a))          # branco levemente azulado
+                p = (int(x * f), int(y * f))
+                cv2.circle(brilho, p, int((r * 2.5) * f), tuple(int(v * .7) for v in c), -1, cv2.LINE_AA, S)
+                cv2.circle(nitido, p, int(r * f), c, -1, cv2.LINE_AA, S)
 
-    def _faiscas(self, camada, peso):
+    def _faiscas(self, nitido, brilho, peso):
+        """Particulas de calor. Estilo em ESTILO_CALOR: "brasa" (ponto que pulsa) ou "bruma" (nuvem de ar quente)."""
         g, f, S = self.g["faisca"], 16, 4
         u = g["idade"] / g["dur"]                        # 0 = nascendo ... 1 = apagando
-        alfa = self._alfa(g, peso) * (.6 + .4 * np.sin(g["fase"] + self.tp * g["freq"]))   # cintila
-        for i in np.flatnonzero(alfa > .05):
-            x, y, a, k, r = float(g["x"][i]), float(g["y"][i]), float(alfa[i]), float(u[i]), float(g["raio"][i])
-            cor = (int((170 - 150 * k) * a), int((235 - 145 * k) * a), int(255 * a))   # branco-amarelo -> laranja
-            fraca, tam = tuple(v // 2 for v in cor), r * (2.2 + 1.2 * (1 - k))
-            cv2.line(camada, (int(x * f), int(y * f)), (int((x - g["vx"][i] * .12) * f), int((y - g["vy"][i] * .12) * f)),
-                     fraca, 1, cv2.LINE_AA, S)           # rastro atras da faisca
-            for da, comp, c in ((0, 1.0, cor), (np.pi / 2, 1.0, cor), (np.pi / 4, .5, fraca), (3 * np.pi / 4, .5, fraca)):
-                ex, ey = math.cos(g["fase"][i] + self.tp + da) * tam * comp, math.sin(g["fase"][i] + self.tp + da) * tam * comp
-                cv2.line(camada, (int((x - ex) * f), int((y - ey) * f)), (int((x + ex) * f), int((y + ey) * f)), c, 1, cv2.LINE_AA, S)
-            cv2.circle(camada, (int(x * f), int(y * f)), int(max(1, r * .5) * f), (int(220 * a), int(250 * a), int(255 * a)), -1, cv2.LINE_AA, S)
+        pulso = .5 + .5 * np.sin(g["fase"] + self.tp * g["freq"] * .5)
+        alfa = self._alfa(g, peso) * (.7 + .3 * pulso)
+        for i in np.flatnonzero(alfa > .04):
+            x, y, a, k, r, pl = (float(g["x"][i]), float(g["y"][i]), float(alfa[i]), float(u[i]),
+                                 float(g["raio"][i]), float(pulso[i]))
+            cor = (int((150 - 140 * k) * a), int((225 - 150 * k) * a), int(255 * a))   # amarelo -> laranja -> brasa
+            p = (int(x * f), int(y * f))
+            if self.ESTILO_CALOR == "bruma":             # bolha de ar quente: cresce, fica translucida e some
+                rr = r * (3 + 5 * k) * (.9 + .2 * pl)
+                cv2.circle(brilho, p, int(rr * f), tuple(int(v * .55) for v in cor), -1, cv2.LINE_AA, S)
+                cv2.circle(nitido, p, int(rr * .35 * f), tuple(int(v * .25) for v in cor), -1, cv2.LINE_AA, S)
+            else:                                        # brasa: miolo claro + halo que respira
+                cv2.circle(brilho, p, int(r * (2.8 + 1.4 * pl) * f), tuple(min(255, int(v * 1.5)) for v in cor), -1, cv2.LINE_AA, S)
+                cv2.circle(nitido, p, int(max(.8, r * .7) * f), (int(210 * a), int(245 * a), int(255 * a)), -1, cv2.LINE_AA, S)
 
 
 class RenderizadorVento:
@@ -155,7 +224,7 @@ class RenderizadorVento:
         self.fases = (y * .028 + x * .011, y * .016 - x * .018, x * .009 + y * .006)
         self.brilhos = (x * .045 + y * .018, x * .021 - y * .037)
         self._chave = self._base = None
-        self.particulas = Particulas(w, h)
+        self.particulas = Particulas(w, h, self.azul)
 
     def quadro(self, t: float, temp: float | None, cooler: bool | None,
                modo: str = "SIMULACAO") -> np.ndarray:
@@ -175,7 +244,7 @@ class RenderizadorVento:
         b1, b2 = self.brilhos  # faixas de luz viajando pelos rastros
         mov *= (.94 + .11 * np.sin(b1 + t * 7.2) + .055 * np.sin(b2 - t * 6.5)).astype(np.float32)[:, :, None]
         frame = np.clip(mov, 0, 255).astype(np.uint8)
-        self.particulas.desenhar(frame, t, mistura if ok else None)
+        self.particulas.desenhar(frame, t, mistura if ok else None, cooler)
 
         # HUD pequeno: o fluxo continua sendo a parte principal da imagem.
         cv2.rectangle(frame, (15, 15), (345, 118), (7, 11, 21), -1)
